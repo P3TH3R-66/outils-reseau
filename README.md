@@ -27,8 +27,7 @@ foreach ($f in $attendu.Keys) {
     if ((Get-FileHash $f -Algorithm SHA256 -ErrorAction Stop).Hash -ne $attendu[$f]) { $ok = $false }
   } catch { $ok = $false }
 }
-if ($ok) { Write-Host 'Empreintes conformes : les scripts sont prets.' -ForegroundColor Green }
-else {
+if ($ok) { Write-Host 'Empreintes conformes : les scripts sont prets.' -ForegroundColor Green } else {
   $attendu.Keys | ForEach-Object { Remove-Item $_ -ErrorAction SilentlyContinue }
   Write-Host 'EMPREINTE INVALIDE ou telechargement rate : tout est supprime, rien a lancer.' -ForegroundColor Red
 }
