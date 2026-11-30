@@ -1,6 +1,6 @@
 <#
- Preuve-Reseau.ps1 v1.1 : mesure le reseau avec des pings, pour comparer avant et apres.
- Lecture seule. Ajoute ses mesures dans Preuve-Reseau.csv (sur le Bureau).
+ Preuve-Reseau.ps1 v1.3 : mesure le reseau avec des pings, pour comparer avant et apres.
+ Lecture seule. Ajoute ses mesures dans Preuve-Reseau.csv (dans le dossier du script).
 
  Usage :
    powershell -ExecutionPolicy Bypass -File .\Preuve-Reseau.ps1 -Etiquette avant
@@ -13,10 +13,11 @@
 param(
     [string]$Etiquette = 'test',
     [int]$Nombre = 50,
-    [string]$Dossier = [Environment]::GetFolderPath('Desktop')
+    [string]$Dossier = $PSScriptRoot
 )
 $ErrorActionPreference = 'Stop'
-$Version = '1.1'
+$Version = '1.3'
+if (-not $Dossier) { $Dossier = [Environment]::GetFolderPath('Desktop') }
 
 function Est-Prive([string]$ip) {
     return ($ip -match '^10\.' -or $ip -match '^192\.168\.' -or $ip -match '^172\.(1[6-9]|2[0-9]|3[01])\.')
@@ -54,7 +55,7 @@ if (Test-Path $csv) {
         Write-Host "Ancien fichier (format v1.0) mis de cote : $cote" -ForegroundColor Yellow
     } elseif (@($ancien | Where-Object { $_.Etiquette -eq $Etiquette }).Count -gt 0) {
         Write-Host "L'etiquette '$Etiquette' existe deja dans $csv." -ForegroundColor Red
-        Write-Host "En choisir une autre (ex. ${Etiquette}2), ou supprimer ce fichier pour repartir a neuf." -ForegroundColor Red
+        Write-Host "En choisir une autre (ex. ${Etiquette}2), ou renommer ce fichier pour repartir a neuf." -ForegroundColor Red
         exit 1
     }
 }

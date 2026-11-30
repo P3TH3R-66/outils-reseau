@@ -1,21 +1,22 @@
 <#
- Audit-Poste.ps1 v1.2 : etat de securite d'un poste Windows 10/11, en lecture seule.
+ Audit-Poste.ps1 v1.3 : etat de securite d'un poste Windows 10/11, en lecture seule.
  Le script ne change aucun reglage. Il ecrit seulement un rapport texte.
 
  Usage (PowerShell ouvert en administrateur, pour tout voir) :
    powershell -ExecutionPolicy Bypass -File .\Audit-Poste.ps1
  Options :
-   -Dossier C:\chemin   ou ecrire le rapport (defaut : le Bureau)
+   -Dossier C:\chemin   ou ecrire le rapport (defaut : le dossier du script)
    -SansReseau          saute le test de double NAT (tracert, environ 15 secondes)
 
  Le fichier est en ASCII sans accents expres : PowerShell 5.1 lit mal l'UTF-8 sans BOM.
 #>
 param(
-    [string]$Dossier = [Environment]::GetFolderPath('Desktop'),
+    [string]$Dossier = $PSScriptRoot,
     [switch]$SansReseau
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $Dossier) { $Dossier = [Environment]::GetFolderPath('Desktop') }
 $lignes = New-Object 'System.Collections.Generic.List[string]'
 $compte = @{ 'OK' = 0; 'A CORRIGER' = 0; 'INFO' = 0; 'NON VERIFIE' = 0 }
 
@@ -56,7 +57,12 @@ try {
     $estAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 } catch { }
 
-$lignes.Add("Audit-Poste v1.2, poste $env:COMPUTERNAME, utilisateur $env:USERNAME, le $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
+# Le compte a juger est celui de la session ouverte a l'ecran, pas celui qui a lance le script :
+# apres le passage en compte standard, une fenetre administrateur tourne sous un autre compte.
+$compteSession = "$env:USERDOMAIN\$env:USERNAME"
+try { $cs = (Get-CimInstance Win32_ComputerSystem).UserName; if ($cs) { $compteSession = $cs } } catch { }
+$nomSession = $compteSession.Split('\')[-1]
+$lignes.Add("Audit-Poste v1.3, poste $env:COMPUTERNAME, session ouverte par $compteSession, script lance par $env:USERNAME, le $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
 $lignes.Add("Lance en administrateur : $estAdmin")
 if (-not $estAdmin) {
     Write-Host 'Pas lance en administrateur : certaines verifications seront incompletes.' -ForegroundColor Yellow
@@ -132,7 +138,7 @@ Essai 'Anti-rancongiciel' {
     else { Note 'INFO' 'Acces controle aux dossiers' 'inactif : recommande sur le dossier de la compagnie' }
 }
 Essai 'Pare-feu' {
-    Get-NetFirewallProfile | ForEach-Object {
+    Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object {
         if ("$($_.Enabled)" -eq 'True') { Note 'OK' ("Pare-feu " + $_.Name) 'actif' }
         else { Note 'A CORRIGER' ("Pare-feu " + $_.Name) 'coupe' }
     }
@@ -140,9 +146,9 @@ Essai 'Pare-feu' {
 
 # ----------------------------------------------------------------- Comptes
 Essai 'Pare-feu entrant' {
-    $ouverts = @(Get-NetFirewallProfile | Where-Object { "$($_.DefaultInboundAction)" -eq 'Allow' } | ForEach-Object { $_.Name })
+    $ouverts = @(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { "$($_.DefaultInboundAction)" -eq 'Allow' } | ForEach-Object { $_.Name })
     if ($ouverts.Count -gt 0) { Note 'A CORRIGER' 'Pare-feu, entrant par defaut' ('tout est autorise en entree sur : ' + ($ouverts -join ', ')) }
-    else { Note 'OK' 'Pare-feu, entrant par defaut' 'bloque sur les trois profils' }
+    else { Note 'OK' 'Pare-feu, entrant par defaut' 'bloque sur les trois profils (politique effective)' }
     $regles = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow)
     Note 'INFO' 'Pare-feu, exceptions entrantes' ("{0} regles actives : a parcourir dans Autoriser une application via le pare-feu" -f $regles.Count)
 }
@@ -160,9 +166,9 @@ Essai 'Administrateurs locaux' {
     }
     if ($membres.Count -eq 0) { Note 'NON VERIFIE' 'Administrateurs locaux' 'liste illisible'; return }
     Note 'INFO' 'Administrateurs locaux' ($membres -join ', ')
-    $moi = $membres | Where-Object { $_ -match ('(^|\\)' + [regex]::Escape($env:USERNAME) + '$') }
-    if ($moi) { Note 'A CORRIGER' 'Compte de tous les jours' "$env:USERNAME est administrateur : mieux vaut un compte standard et un compte admin a part" }
-    else { Note 'OK' 'Compte de tous les jours' "$env:USERNAME n'est pas administrateur" }
+    $moi = $membres | Where-Object { $_ -match ('(^|\\)' + [regex]::Escape($nomSession) + '$') }
+    if ($moi) { Note 'A CORRIGER' 'Compte de tous les jours' "$nomSession (session ouverte) est administrateur : mieux vaut un compte standard et un compte admin a part" }
+    else { Note 'OK' 'Compte de tous les jours' "$nomSession (session ouverte) n'est pas administrateur" }
 }
 Essai 'Comptes actifs' {
     $actifs = @(Get-LocalUser | Where-Object { $_.Enabled } | ForEach-Object { $_.Name })
