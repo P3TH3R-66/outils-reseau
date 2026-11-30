@@ -1,0 +1,5 @@
+# Resultats des scripts : adresses IP, noms de poste et de comptes
+*.txt
+*.csv
+Audit-Poste_*
+Preuve-Reseau.csv

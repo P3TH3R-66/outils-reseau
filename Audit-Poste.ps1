@@ -1,0 +1,271 @@
+<#
+ Audit-Poste.ps1 : etat de securite d'un poste Windows 10/11, en lecture seule.
+ Le script ne change aucun reglage. Il ecrit seulement un rapport texte.
+
+ Usage (PowerShell ouvert en administrateur, pour tout voir) :
+   powershell -ExecutionPolicy Bypass -File .\Audit-Poste.ps1
+ Options :
+   -Dossier C:\chemin   ou ecrire le rapport (defaut : le Bureau)
+   -SansReseau          saute le test de double NAT (tracert, environ 15 secondes)
+
+ Le fichier est en ASCII sans accents expres : PowerShell 5.1 lit mal l'UTF-8 sans BOM.
+#>
+param(
+    [string]$Dossier = [Environment]::GetFolderPath('Desktop'),
+    [switch]$SansReseau
+)
+
+$ErrorActionPreference = 'Stop'
+$lignes = New-Object 'System.Collections.Generic.List[string]'
+$compte = @{ 'OK' = 0; 'A CORRIGER' = 0; 'INFO' = 0; 'NON VERIFIE' = 0 }
+
+function Note([string]$etat, [string]$sujet, [string]$detail) {
+    $compte[$etat]++
+    $l = ('[{0,-11}] {1} : {2}' -f $etat, $sujet, $detail)
+    $lignes.Add($l)
+    $couleur = 'Gray'
+    if ($etat -eq 'OK') { $couleur = 'Green' }
+    if ($etat -eq 'A CORRIGER') { $couleur = 'Yellow' }
+    if ($etat -eq 'NON VERIFIE') { $couleur = 'DarkGray' }
+    Write-Host $l -ForegroundColor $couleur
+}
+
+function Section([string]$titre) {
+    $lignes.Add('')
+    $lignes.Add("=== $titre ===")
+    Write-Host ''
+    Write-Host "=== $titre ===" -ForegroundColor Cyan
+}
+
+function Essai([string]$sujet, [scriptblock]$code) {
+    try { & $code }
+    catch { Note 'NON VERIFIE' $sujet $_.Exception.Message }
+}
+
+function Est-Prive([string]$ip) {
+    if ($ip -match '^10\.') { return $true }
+    if ($ip -match '^192\.168\.') { return $true }
+    if ($ip -match '^172\.(1[6-9]|2[0-9]|3[01])\.') { return $true }
+    if ($ip -match '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.') { return $true }
+    return $false
+}
+
+$estAdmin = $false
+try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $estAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch { }
+
+$lignes.Add("Audit du poste $env:COMPUTERNAME, utilisateur $env:USERNAME, le $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
+$lignes.Add("Lance en administrateur : $estAdmin")
+if (-not $estAdmin) {
+    Write-Host 'Pas lance en administrateur : certaines verifications seront incompletes.' -ForegroundColor Yellow
+}
+
+# ---------------------------------------------------------------- Systeme
+Section 'Systeme et mises a jour'
+Essai 'Windows' {
+    $os = Get-CimInstance Win32_OperatingSystem
+    Note 'INFO' 'Windows' ("{0}, version {1}" -f $os.Caption, $os.Version)
+    if ($os.Caption -match 'Windows 10') {
+        Note 'A CORRIGER' 'Windows 10' 'fin du soutien gratuit en octobre 2025 : verifier que le poste recoit encore des correctifs'
+    }
+}
+Essai 'Derniere mise a jour' {
+    $hf = Get-HotFix | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
+    if (-not $hf) { Note 'NON VERIFIE' 'Derniere mise a jour' 'aucune date trouvee'; return }
+    $jours = [int]((Get-Date) - $hf.InstalledOn).TotalDays
+    if ($jours -le 45) { Note 'OK' 'Derniere mise a jour' ("{0}, il y a {1} jours" -f $hf.HotFixID, $jours) }
+    else { Note 'A CORRIGER' 'Derniere mise a jour' ("{0}, il y a {1} jours : lancer Windows Update" -f $hf.HotFixID, $jours) }
+}
+Essai 'Espace disque' {
+    Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
+        if ($_.Size -gt 0) {
+            $pct = [int](100 * $_.FreeSpace / $_.Size)
+            $txt = ("{0} Go libres sur {1} Go ({2} %)" -f [int]($_.FreeSpace / 1GB), [int]($_.Size / 1GB), $pct)
+            if ($pct -lt 15) { Note 'A CORRIGER' ("Disque " + $_.DeviceID) $txt } else { Note 'OK' ("Disque " + $_.DeviceID) $txt }
+        }
+    }
+}
+
+# ------------------------------------------------------------ Chiffrement
+Section 'Chiffrement du disque'
+Essai 'Chiffrement' {
+    $fait = $false
+    if ($estAdmin -and (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)) {
+        try {
+            $v = Get-BitLockerVolume -MountPoint $env:SystemDrive
+            $fait = $true
+            if ("$($v.ProtectionStatus)" -eq 'On') {
+                Note 'OK' ("BitLocker " + $env:SystemDrive) ("protection active, {0} % chiffre" -f $v.EncryptionPercentage)
+            } else {
+                Note 'A CORRIGER' ("BitLocker " + $env:SystemDrive) ("protection {0}, etat {1} : disque lisible en cas de vol" -f $v.ProtectionStatus, $v.VolumeStatus)
+            }
+        } catch { $fait = $false }
+    }
+    if (-not $fait) {
+        $shell = New-Object -ComObject Shell.Application
+        $code = $shell.NameSpace($env:SystemDrive).Self.ExtendedProperty('System.Volume.BitLockerProtection')
+        if ($code -eq 1 -or $code -eq 3 -or $code -eq 5) { Note 'OK' ("Chiffrement " + $env:SystemDrive) "actif (code $code)" }
+        elseif ($null -eq $code) { Note 'NON VERIFIE' ("Chiffrement " + $env:SystemDrive) 'etat illisible, relancer en administrateur' }
+        else { Note 'A CORRIGER' ("Chiffrement " + $env:SystemDrive) "inactif ou suspendu (code $code) : disque lisible en cas de vol" }
+    }
+}
+
+# --------------------------------------------------------------- Antivirus
+Section 'Antivirus et pare-feu'
+Essai 'Antivirus installes' {
+    $av = Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct
+    $noms = ($av | ForEach-Object { $_.displayName } | Sort-Object -Unique) -join ', '
+    if ($noms) { Note 'INFO' 'Antivirus installes' $noms } else { Note 'A CORRIGER' 'Antivirus installes' 'aucun declare a Windows' }
+}
+Essai 'Defender' {
+    $mp = Get-MpComputerStatus
+    if ($mp.RealTimeProtectionEnabled) { Note 'OK' 'Defender temps reel' 'actif' }
+    else { Note 'A CORRIGER' 'Defender temps reel' 'coupe (normal seulement si un autre antivirus est actif)' }
+    if ($mp.AntivirusSignatureAge -le 3) { Note 'OK' 'Signatures Defender' ("agees de {0} jour(s)" -f $mp.AntivirusSignatureAge) }
+    else { Note 'A CORRIGER' 'Signatures Defender' ("agees de {0} jours" -f $mp.AntivirusSignatureAge) }
+}
+Essai 'Anti-rancongiciel' {
+    $pref = Get-MpPreference
+    if ($pref.EnableControlledFolderAccess -eq 1) { Note 'OK' 'Acces controle aux dossiers' 'actif' }
+    else { Note 'INFO' 'Acces controle aux dossiers' 'inactif : recommande sur le dossier de la compagnie' }
+}
+Essai 'Pare-feu' {
+    Get-NetFirewallProfile | ForEach-Object {
+        if ("$($_.Enabled)" -eq 'True') { Note 'OK' ("Pare-feu " + $_.Name) 'actif' }
+        else { Note 'A CORRIGER' ("Pare-feu " + $_.Name) 'coupe' }
+    }
+}
+
+# ----------------------------------------------------------------- Comptes
+Section 'Comptes'
+Essai 'Administrateurs locaux' {
+    $membres = @()
+    try {
+        $membres = @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.Name })
+    } catch {
+        $groupe = (New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')).Translate([Security.Principal.NTAccount]).Value.Split('\')[-1]
+        $sortie = & net.exe localgroup $groupe
+        $debut = ($sortie | Select-String '^-----').LineNumber
+        if ($debut) { $membres = @($sortie[$debut..($sortie.Count - 3)] | Where-Object { $_.Trim() }) }
+    }
+    if ($membres.Count -eq 0) { Note 'NON VERIFIE' 'Administrateurs locaux' 'liste illisible'; return }
+    Note 'INFO' 'Administrateurs locaux' ($membres -join ', ')
+    $moi = $membres | Where-Object { $_ -match ('(^|\\)' + [regex]::Escape($env:USERNAME) + '$') }
+    if ($moi) { Note 'A CORRIGER' 'Compte de tous les jours' "$env:USERNAME est administrateur : mieux vaut un compte standard et un compte admin a part" }
+    else { Note 'OK' 'Compte de tous les jours' "$env:USERNAME n'est pas administrateur" }
+}
+Essai 'Comptes actifs' {
+    $actifs = @(Get-LocalUser | Where-Object { $_.Enabled } | ForEach-Object { $_.Name })
+    Note 'INFO' 'Comptes locaux actifs' ($actifs -join ', ')
+}
+
+# ------------------------------------------------------------------ Reseau
+Section 'Reseau et DNS'
+$passerelles = @()
+Essai 'Connexion' {
+    $conf = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway })
+    if ($conf.Count -eq 0) { Note 'NON VERIFIE' 'Connexion' 'aucune interface avec passerelle'; return }
+    $filtrants = @{
+        '149.112.121.20' = 'CIRA Protege'; '149.112.122.20' = 'CIRA Protege'
+        '149.112.121.30' = 'CIRA Famille'; '149.112.122.30' = 'CIRA Famille'
+        '9.9.9.9' = 'Quad9'; '149.112.112.112' = 'Quad9'
+        '1.1.1.2' = 'Cloudflare securite'; '1.0.0.2' = 'Cloudflare securite'
+    }
+    foreach ($c in $conf) {
+        $gw = "$($c.IPv4DefaultGateway[0].NextHop)"
+        $script:passerelles += $gw
+        $ip = ($c.IPv4Address | ForEach-Object { $_.IPAddress }) -join ', '
+        Note 'INFO' ("Interface " + $c.InterfaceAlias) "adresse $ip, passerelle $gw"
+        $dns = @($c.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses })
+        foreach ($d in $dns) {
+            if ($filtrants.ContainsKey($d)) { Note 'OK' "DNS $d" ($filtrants[$d] + ', filtre les sites malveillants') }
+            elseif ($d -eq $gw) { Note 'INFO' "DNS $d" 'le poste passe par le routeur : le vrai DNS se regle dans le routeur' }
+            else { Note 'INFO' "DNS $d" 'DNS sans filtrage connu de ce script' }
+        }
+    }
+}
+Essai 'DNS chiffre' {
+    $cle = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters'
+    $doh = $false
+    if (Test-Path $cle) {
+        $doh = [bool](Get-ChildItem $cle -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'DohInterfaceSettings' } | Select-Object -First 1)
+    }
+    if ($doh) { Note 'OK' 'DNS chiffre (DoH) dans Windows' 'configure sur au moins une interface' }
+    else { Note 'INFO' 'DNS chiffre (DoH) dans Windows' 'non configure : a activer sur un portable qui sort de la maison' }
+}
+Essai 'Profil reseau' {
+    Get-NetConnectionProfile | ForEach-Object { Note 'INFO' ("Reseau " + $_.Name) ("profil {0}" -f $_.NetworkCategory) }
+}
+Essai 'Wi-Fi' {
+    $w = & netsh.exe wlan show interfaces 2>$null
+    $auth = $w | Select-String '^\s*Authenti\S*\s*:\s*(.+)$' | Select-Object -First 1
+    if (-not $auth) { Note 'INFO' 'Wi-Fi' 'pas de connexion Wi-Fi active (poste branche par cable ?)'; return }
+    $val = $auth.Matches[0].Groups[1].Value.Trim()
+    if ($val -match 'WPA3|WPA2') { Note 'OK' 'Securite du Wi-Fi' $val }
+    else { Note 'A CORRIGER' 'Securite du Wi-Fi' "$val : passer a WPA2 ou WPA3 dans le routeur" }
+}
+if ($SansReseau) {
+    Note 'INFO' 'Double NAT' 'test saute (-SansReseau)'
+} else {
+    Essai 'Double NAT' {
+        $t = & tracert.exe -d -h 4 -w 800 1.1.1.1 2>$null
+        $sauts = @()
+        foreach ($ligne in $t) {
+            if ($ligne -match '^\s*\d+\s') {
+                $m = [regex]::Match($ligne, '(\d{1,3}\.){3}\d{1,3}\s*$')
+                if ($m.Success) { $sauts += $m.Value.Trim() } else { $sauts += '*' }
+            }
+        }
+        $prives = @($sauts | Where-Object { $_ -ne '*' -and (Est-Prive $_) })
+        $txt = 'premiers sauts : ' + ($sauts -join ' > ')
+        if ($sauts.Count -eq 0) { Note 'NON VERIFIE' 'Double NAT' 'tracert sans reponse' }
+        elseif ($prives.Count -ge 2) { Note 'A CORRIGER' 'Double NAT' ("{0} routeurs prives en serie, {1}" -f $prives.Count, $txt) }
+        else { Note 'OK' 'Double NAT' ("un seul routeur prive, {0}" -f $txt) }
+    }
+}
+
+# -------------------------------------------------------------- Exposition
+Section 'Services exposes'
+Essai 'Bureau a distance' {
+    $v = (Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server').fDenyTSConnections
+    if ($v -eq 0) { Note 'A CORRIGER' 'Bureau a distance (RDP)' 'active : a couper si personne ne s''en sert' }
+    else { Note 'OK' 'Bureau a distance (RDP)' 'coupe' }
+}
+Essai 'SMB1' {
+    $s = Get-SmbServerConfiguration
+    if ($s.EnableSMB1Protocol) { Note 'A CORRIGER' 'SMB1' 'actif : vieux protocole a couper' } else { Note 'OK' 'SMB1' 'coupe' }
+}
+Essai 'Partages' {
+    $p = @(Get-SmbShare | Where-Object { -not $_.Special } | ForEach-Object { $_.Name + ' (' + $_.Path + ')' })
+    if ($p.Count -gt 0) { Note 'INFO' 'Dossiers partages sur le reseau' ($p -join ', ') }
+    else { Note 'OK' 'Dossiers partages sur le reseau' 'aucun' }
+}
+
+# ------------------------------------------------------------- Sauvegarde
+Section 'Sauvegarde (indices seulement)'
+Essai 'Outils de sauvegarde' {
+    $vus = @()
+    foreach ($n in 'OneDrive', 'syncthing', 'GoogleDriveFS', 'Dropbox', 'Cryptomator') {
+        if (Get-Process -Name $n -ErrorAction SilentlyContinue) { $vus += $n }
+    }
+    if ($vus.Count -gt 0) { Note 'INFO' 'Outils en marche' ($vus -join ', ') }
+    else { Note 'A CORRIGER' 'Outils en marche' 'aucun outil de synchro ou de sauvegarde detecte' }
+    $lignes.Add('  Un outil qui tourne ne prouve pas une sauvegarde : restaurer un fichier pour le verifier.')
+}
+
+# ----------------------------------------------------------------- Resume
+Section 'Resume'
+$resume = ("OK : {0}   A corriger : {1}   Info : {2}   Non verifie : {3}" -f $compte['OK'], $compte['A CORRIGER'], $compte['INFO'], $compte['NON VERIFIE'])
+$lignes.Add($resume)
+Write-Host $resume -ForegroundColor White
+
+try {
+    if (-not (Test-Path $Dossier)) { New-Item -ItemType Directory -Path $Dossier | Out-Null }
+    $fichier = Join-Path $Dossier ("Audit-Poste_{0}_{1}.txt" -f $env:COMPUTERNAME, (Get-Date -Format 'yyyy-MM-dd_HHmm'))
+    $lignes | Set-Content -Path $fichier -Encoding UTF8
+    Write-Host "Rapport : $fichier" -ForegroundColor Cyan
+} catch {
+    Write-Host "Rapport non ecrit : $($_.Exception.Message)" -ForegroundColor Red
+}
