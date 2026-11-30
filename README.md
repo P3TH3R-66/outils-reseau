@@ -89,4 +89,4 @@ Les rapports et le CSV contiennent des adresses IP, des noms de poste et de comp
 
 ## Etat des tests
 
-Testes sur Windows 11 Pro, par cable, avec et sans droits administrateur (v1.3 : sans droits administrateur seulement). Pas encore testes avec deux comptes Windows distincts, sur Windows Famille, sur Windows 10, ni en Wi-Fi.
+Testes sur Windows 11 Pro, par cable, avec et sans droits administrateur. Pas encore testes avec deux comptes Windows distincts, sur Windows Famille, sur Windows 10, ni en Wi-Fi.
