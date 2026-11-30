@@ -1,5 +1,5 @@
 <#
- Preuve-Reseau.ps1 v1.3 : mesure le reseau avec des pings, pour comparer avant et apres.
+ Preuve-Reseau.ps1 v1.4 : mesure le reseau avec des pings, pour comparer avant et apres.
  Lecture seule. Ajoute ses mesures dans Preuve-Reseau.csv (dans le dossier du script).
 
  Usage :
@@ -12,11 +12,11 @@
 #>
 param(
     [string]$Etiquette = 'test',
-    [int]$Nombre = 50,
+    [ValidateRange(2, 500)][int]$Nombre = 50,
     [string]$Dossier = $PSScriptRoot
 )
 $ErrorActionPreference = 'Stop'
-$Version = '1.3'
+$Version = '1.4'
 if (-not $Dossier) { $Dossier = [Environment]::GetFolderPath('Desktop') }
 
 function Est-Prive([string]$ip) {
@@ -35,12 +35,19 @@ function Mediane($valeurs) {
 function Temps-Dns([string]$nom, [string]$serveur, [bool]$absentAccepte) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $ok = $true
+    $code = 0
     try { Resolve-DnsName -Name $nom -Type A -Server $serveur -DnsOnly -ErrorAction Stop | Out-Null }
-    catch { $ok = $false }
+    catch {
+        $ok = $false
+        $e = $_.Exception
+        while ($e -and -not ($e -is [ComponentModel.Win32Exception])) { $e = $e.InnerException }
+        if ($e) { $code = $e.NativeErrorCode }
+    }
     $sw.Stop()
     $ms = $sw.Elapsed.TotalMilliseconds
-    # Un nom invente renvoie "nom inexistant" : c'est une reponse valide, sauf si elle a pris plus de 2 secondes (delai depasse)
-    if (-not $ok -and $absentAccepte -and $ms -lt 2000) { $ok = $true }
+    # 9003 = le serveur a repondu "nom inexistant" : c'est la reponse attendue pour un nom invente.
+    # Tout autre code (echec du serveur, refus, delai depasse) reste un echec.
+    if (-not $ok -and $absentAccepte -and $code -eq 9003) { $ok = $true }
     return [pscustomobject]@{ Ms = $ms; Ok = $ok }
 }
 
@@ -60,11 +67,22 @@ if (Test-Path $csv) {
     }
 }
 
-$conf = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1
+# La connexion mesuree est celle que Windows utilise vraiment pour sortir sur Internet
+$candidats = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway })
+$conf = $null
+try {
+    $route = Find-NetRoute -RemoteIPAddress '1.1.1.1' | Where-Object { $_.InterfaceIndex } | Select-Object -First 1
+    if ($route) { $conf = $candidats | Where-Object { $_.InterfaceIndex -eq $route.InterfaceIndex } | Select-Object -First 1 }
+} catch { }
+if (-not $conf) { $conf = $candidats | Select-Object -First 1 }
+if ($conf -and $candidats.Count -gt 1) {
+    Write-Host ("Plusieurs connexions actives ({0}) : la mesure passe par {1}." -f (($candidats | ForEach-Object { $_.InterfaceAlias }) -join ', '), $conf.InterfaceAlias) -ForegroundColor Yellow
+}
 if (-not $conf) { Write-Host 'Aucune connexion avec passerelle.' -ForegroundColor Red; exit 1 }
 $gw = "$($conf.IPv4DefaultGateway[0].NextHop)"
 $dns = @($conf.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses })[0]
 $lien = $conf.InterfaceAlias
+if (-not $dns) { Write-Host 'Aucun serveur DNS IPv4 sur cette connexion : mesure impossible.' -ForegroundColor Red; exit 1 }
 $quand = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 Write-Host "Preuve-Reseau v$Version, mesure '$Etiquette' sur $lien, passerelle $gw, DNS $dns, $Nombre pings par cible" -ForegroundColor Cyan
 
@@ -90,7 +108,7 @@ foreach ($nom in $cibles.Keys) {
         $med = Mediane $temps
         $ecarts = @()
         for ($i = 1; $i -lt $temps.Count; $i++) { $ecarts += [math]::Abs($temps[$i] - $temps[$i - 1]) }
-        if ($ecarts.Count -gt 0) { $gigue = [math]::Round(($ecarts | Measure-Object -Average).Average, 1) } else { $gigue = 0 }
+        if ($ecarts.Count -gt 0) { $gigue = [math]::Round(($ecarts | Measure-Object -Average).Average, 1) } else { $gigue = $null }
     }
     $resultats += Ligne $nom $ip $perte $min $med $moy $max $gigue
 }
@@ -131,8 +149,8 @@ foreach ($ligne in (& tracert.exe -d -h 4 -w 800 1.1.1.1 2>$null)) {
 }
 
 $resultats | Format-Table Cible, Adresse, Perte_pct, Min_ms, Med_ms, Moy_ms, Max_ms, Gigue_ms -AutoSize
-$nat = 'un seul routeur'
-if ($prives -eq 0) { $nat = 'aucun vu' }
+$nat = 'rien n''indique un double NAT, sans le prouver'
+if ($prives -eq 0) { $nat = 'aucune vue, rien a conclure' }
 if ($prives -ge 2) { $nat = 'indice de double NAT, a confirmer dans les routeurs' }
 if ($cgnat) { $nat += ' ; adresse partagee du fournisseur (CGNAT) sur le chemin' }
 Write-Host ("Adresses privees en serie : {0} ({1}). Sauts : {2}" -f $prives, $nat, ($sauts -join ' > '))

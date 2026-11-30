@@ -1,5 +1,5 @@
 <#
- Audit-Poste.ps1 v1.3 : etat de securite d'un poste Windows 10/11, en lecture seule.
+ Audit-Poste.ps1 v1.4 : etat de securite d'un poste Windows 10/11, en lecture seule.
  Le script ne change aucun reglage. Il ecrit seulement un rapport texte.
 
  Usage (PowerShell ouvert en administrateur, pour tout voir) :
@@ -59,10 +59,15 @@ try {
 
 # Le compte a juger est celui de la session ouverte a l'ecran, pas celui qui a lance le script :
 # apres le passage en compte standard, une fenetre administrateur tourne sous un autre compte.
-$compteSession = "$env:USERDOMAIN\$env:USERNAME"
-try { $cs = (Get-CimInstance Win32_ComputerSystem).UserName; if ($cs) { $compteSession = $cs } } catch { }
-$nomSession = $compteSession.Split('\')[-1]
-$lignes.Add("Audit-Poste v1.3, poste $env:COMPUTERNAME, session ouverte par $compteSession, script lance par $env:USERNAME, le $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
+# S'il est impossible de savoir qui a la session ouverte, le script le dit au lieu de deviner.
+$compteSession = $null; $sidSession = $null
+try { $compteSession = (Get-CimInstance Win32_ComputerSystem).UserName } catch { }
+if ($compteSession) {
+    try { $sidSession = (New-Object Security.Principal.NTAccount($compteSession)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { }
+}
+$nomSession = 'inconnu'; $affSession = 'inconnue'
+if ($compteSession) { $nomSession = $compteSession.Split('\')[-1]; $affSession = $compteSession }
+$lignes.Add("Audit-Poste v1.4, poste $env:COMPUTERNAME, session ouverte par $affSession, script lance par $env:USERNAME, le $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
 $lignes.Add("Lance en administrateur : $estAdmin")
 if (-not $estAdmin) {
     Write-Host 'Pas lance en administrateur : certaines verifications seront incompletes.' -ForegroundColor Yellow
@@ -112,7 +117,7 @@ Essai 'Chiffrement' {
     if (-not $fait) {
         $shell = New-Object -ComObject Shell.Application
         $code = $shell.NameSpace($env:SystemDrive).Self.ExtendedProperty('System.Volume.BitLockerProtection')
-        if ($code -eq 1) { Note 'OK' ("Chiffrement " + $env:SystemDrive) 'actif (lu sans droits admin, a confirmer en administrateur)' }
+        if ($code -eq 1) { Note 'INFO' ("Chiffrement " + $env:SystemDrive) 'semble actif, mais lu sans droits admin : relancer en administrateur pour un verdict' }
         elseif ($null -eq $code) { Note 'NON VERIFIE' ("Chiffrement " + $env:SystemDrive) 'etat illisible, relancer en administrateur' }
         else { Note 'NON VERIFIE' ("Chiffrement " + $env:SystemDrive) "code $code, etat incertain : relancer en administrateur" }
     }
@@ -146,18 +151,25 @@ Essai 'Pare-feu' {
 
 # ----------------------------------------------------------------- Comptes
 Essai 'Pare-feu entrant' {
-    $ouverts = @(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { "$($_.DefaultInboundAction)" -eq 'Allow' } | ForEach-Object { $_.Name })
+    $profils = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
+    $ouverts = @($profils | Where-Object { "$($_.DefaultInboundAction)" -eq 'Allow' } | ForEach-Object { $_.Name })
+    $bloques = @($profils | Where-Object { "$($_.DefaultInboundAction)" -eq 'Block' })
     if ($ouverts.Count -gt 0) { Note 'A CORRIGER' 'Pare-feu, entrant par defaut' ('tout est autorise en entree sur : ' + ($ouverts -join ', ')) }
-    else { Note 'OK' 'Pare-feu, entrant par defaut' 'bloque sur les trois profils (politique effective)' }
-    $regles = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow)
-    Note 'INFO' 'Pare-feu, exceptions entrantes' ("{0} regles actives : a parcourir dans Autoriser une application via le pare-feu" -f $regles.Count)
+    elseif ($profils.Count -eq 3 -and $bloques.Count -eq 3) { Note 'OK' 'Pare-feu, entrant par defaut' 'bloque sur les trois profils (politique effective)' }
+    else { Note 'NON VERIFIE' 'Pare-feu, entrant par defaut' ("{0} profil(s) lu(s), {1} en blocage explicite : etat incertain" -f $profils.Count, $bloques.Count) }
+    $regles = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Enabled True -Action Allow)
+    Note 'INFO' 'Pare-feu, exceptions entrantes' ("{0} regles actives : a parcourir dans Autoriser une application via le pare-feu (un compte, pas un jugement)" -f $regles.Count)
 }
 
 Section 'Comptes'
 Essai 'Administrateurs locaux' {
-    $membres = @()
+    $membres = @(); $sids = @(); $groupes = @(); $listeFiable = $false
     try {
-        $membres = @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.Name })
+        $m = @(Get-LocalGroupMember -SID 'S-1-5-32-544')
+        $membres = @($m | ForEach-Object { $_.Name })
+        $sids = @($m | ForEach-Object { "$($_.SID)" })
+        $groupes = @($m | Where-Object { "$($_.ObjectClass)" -match 'Group' } | ForEach-Object { $_.Name })
+        $listeFiable = $true
     } catch {
         $groupe = (New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')).Translate([Security.Principal.NTAccount]).Value.Split('\')[-1]
         $sortie = & net.exe localgroup $groupe
@@ -166,9 +178,12 @@ Essai 'Administrateurs locaux' {
     }
     if ($membres.Count -eq 0) { Note 'NON VERIFIE' 'Administrateurs locaux' 'liste illisible'; return }
     Note 'INFO' 'Administrateurs locaux' ($membres -join ', ')
-    $moi = $membres | Where-Object { $_ -match ('(^|\\)' + [regex]::Escape($nomSession) + '$') }
-    if ($moi) { Note 'A CORRIGER' 'Compte de tous les jours' "$nomSession (session ouverte) est administrateur : mieux vaut un compte standard et un compte admin a part" }
-    else { Note 'OK' 'Compte de tous les jours' "$nomSession (session ouverte) n'est pas administrateur" }
+    $sujet = 'Compte de tous les jours'
+    if (-not $sidSession) { Note 'NON VERIFIE' $sujet 'session ouverte non identifiee (session distante, ou personne a l''ecran) : relancer depuis la session du compte a verifier'; return }
+    if (-not $listeFiable) { Note 'NON VERIFIE' $sujet "liste des administrateurs lue par un moyen de secours : verifier $nomSession a la main"; return }
+    if ($sids -contains $sidSession) { Note 'A CORRIGER' $sujet "$nomSession (session ouverte) est administrateur : mieux vaut un compte standard et un compte admin a part" }
+    elseif ($groupes.Count -gt 0) { Note 'NON VERIFIE' $sujet ("$nomSession n'est pas membre direct, mais des groupes sont administrateurs : " + ($groupes -join ', ')) }
+    else { Note 'OK' $sujet "$nomSession (session ouverte) n'est pas administrateur" }
 }
 Essai 'Comptes actifs' {
     $actifs = @(Get-LocalUser | Where-Object { $_.Enabled } | ForEach-Object { $_.Name })
@@ -252,9 +267,10 @@ if ($SansReseau) {
         }
         $prives = @($sauts | Where-Object { $_ -ne '*' -and (Est-Prive $_) })
         $txt = 'premiers sauts : ' + ($sauts -join ' > ')
-        if ($sauts.Count -eq 0) { Note 'NON VERIFIE' 'Double NAT' 'tracert sans reponse' }
+        $utiles = @($sauts | Where-Object { $_ -ne '*' })
+        if ($utiles.Count -eq 0) { Note 'NON VERIFIE' 'Double NAT' ('aucun saut exploitable, ' + $txt) }
         elseif ($prives.Count -ge 2) { Note 'INFO' 'Double NAT' ("indice seulement : {0} adresses privees en serie, a confirmer dans les routeurs, {1}" -f $prives.Count, $txt) }
-        else { Note 'OK' 'Double NAT' ("un seul routeur prive, {0}" -f $txt) }
+        else { Note 'INFO' 'Double NAT' ("{0} adresse(s) privee(s) au debut du chemin : rien n'indique un double NAT, sans le prouver, {1}" -f $prives.Count, $txt) }
     }
 }
 
@@ -295,9 +311,10 @@ Write-Host $resume -ForegroundColor White
 
 try {
     if (-not (Test-Path $Dossier)) { New-Item -ItemType Directory -Path $Dossier | Out-Null }
-    $fichier = Join-Path $Dossier ("Audit-Poste_{0}_{1}.txt" -f $env:COMPUTERNAME, (Get-Date -Format 'yyyy-MM-dd_HHmm'))
+    $fichier = Join-Path $Dossier ("Audit-Poste_{0}_{1}.txt" -f $env:COMPUTERNAME, (Get-Date -Format 'yyyy-MM-dd_HHmmss'))
     $lignes | Set-Content -Path $fichier -Encoding UTF8
     Write-Host "Rapport : $fichier" -ForegroundColor Cyan
 } catch {
     Write-Host "Rapport non ecrit : $($_.Exception.Message)" -ForegroundColor Red
+    exit 2
 }
