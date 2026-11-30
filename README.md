@@ -34,12 +34,12 @@ Sur un vieux Windows 10, si le telechargement refuse de partir :
 
 ## Empreintes SHA-256
 
-A calculer sur le fichier telecharge de GitHub, pas sur la copie locale (Git change les fins de ligne).
+Calculees sur les fichiers telecharges de GitHub a l'etiquette indiquee. PowerShell affiche l'empreinte en majuscules, c'est la meme.
 
 | Version | Fichier | SHA-256 |
 |---|---|---|
-| v1.0 | Audit-Poste.ps1 | a remplir apres la publication |
-| v1.0 | Preuve-Reseau.ps1 | a remplir apres la publication |
+| v1.0 | Audit-Poste.ps1 | `3f6c09c5332469772bb0990718987334fc748e6dd4beaaf09525c7e8d8a46d07` |
+| v1.0 | Preuve-Reseau.ps1 | `579c553dfe2e22847395319e2ae7fdd93fc168fb843f4e608bd121fb7f56d898` |
 
 ## Ce qui ne va jamais dans ce depot
 
