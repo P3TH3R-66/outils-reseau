@@ -1,5 +1,5 @@
 <#
- Audit-Poste.ps1 v1.1 : etat de securite d'un poste Windows 10/11, en lecture seule.
+ Audit-Poste.ps1 v1.2 : etat de securite d'un poste Windows 10/11, en lecture seule.
  Le script ne change aucun reglage. Il ecrit seulement un rapport texte.
 
  Usage (PowerShell ouvert en administrateur, pour tout voir) :
@@ -56,7 +56,7 @@ try {
     $estAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 } catch { }
 
-$lignes.Add("Audit-Poste v1.1, poste $env:COMPUTERNAME, utilisateur $env:USERNAME, le $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
+$lignes.Add("Audit-Poste v1.2, poste $env:COMPUTERNAME, utilisateur $env:USERNAME, le $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
 $lignes.Add("Lance en administrateur : $estAdmin")
 if (-not $estAdmin) {
     Write-Host 'Pas lance en administrateur : certaines verifications seront incompletes.' -ForegroundColor Yellow
@@ -139,6 +139,14 @@ Essai 'Pare-feu' {
 }
 
 # ----------------------------------------------------------------- Comptes
+Essai 'Pare-feu entrant' {
+    $ouverts = @(Get-NetFirewallProfile | Where-Object { "$($_.DefaultInboundAction)" -eq 'Allow' } | ForEach-Object { $_.Name })
+    if ($ouverts.Count -gt 0) { Note 'A CORRIGER' 'Pare-feu, entrant par defaut' ('tout est autorise en entree sur : ' + ($ouverts -join ', ')) }
+    else { Note 'OK' 'Pare-feu, entrant par defaut' 'bloque sur les trois profils' }
+    $regles = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow)
+    Note 'INFO' 'Pare-feu, exceptions entrantes' ("{0} regles actives : a parcourir dans Autoriser une application via le pare-feu" -f $regles.Count)
+}
+
 Section 'Comptes'
 Essai 'Administrateurs locaux' {
     $membres = @()
@@ -162,6 +170,22 @@ Essai 'Comptes actifs' {
 }
 
 # ------------------------------------------------------------------ Reseau
+Essai 'Controle de compte (UAC)' {
+    $u = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    if ($u.EnableLUA -ne 1) { Note 'A CORRIGER' 'Controle de compte (UAC)' 'desactive' }
+    elseif ($u.ConsentPromptBehaviorAdmin -eq 0) { Note 'A CORRIGER' 'Controle de compte (UAC)' 'ne demande jamais de confirmation' }
+    else { Note 'OK' 'Controle de compte (UAC)' 'actif' }
+}
+Essai 'Ouverture de session automatique' {
+    $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    if ("$($w.AutoAdminLogon)" -eq '1') { Note 'A CORRIGER' 'Ouverture de session automatique' 'active : le poste s''ouvre sans mot de passe' }
+    else { Note 'OK' 'Ouverture de session automatique' 'coupee' }
+}
+Essai 'Compte Invite' {
+    $g = Get-LocalUser | Where-Object { "$($_.SID)" -like 'S-1-5-21-*-501' }
+    if ($g -and $g.Enabled) { Note 'A CORRIGER' 'Compte Invite' 'actif' } else { Note 'OK' 'Compte Invite' 'coupe' }
+}
+
 Section 'Reseau et DNS'
 $passerelles = @()
 Essai 'Connexion' {
