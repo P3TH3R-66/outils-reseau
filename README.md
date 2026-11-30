@@ -66,4 +66,4 @@ Les rapports et le CSV contiennent des adresses IP, des noms de poste et de comp
 
 ## Etat des tests
 
-Testes sur Windows 11 Pro, par cable. Pas encore testes sur Windows Famille, Windows 10, ni en Wi-Fi. La v1.2 de l'audit n'a pas encore tourne en administrateur.
+Testes sur Windows 11 Pro, par cable, avec et sans droits administrateur. Pas encore testes sur Windows Famille, Windows 10, ni en Wi-Fi.
