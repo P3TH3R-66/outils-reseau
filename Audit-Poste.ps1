@@ -1,5 +1,5 @@
 <#
- Audit-Poste.ps1 : etat de securite d'un poste Windows 10/11, en lecture seule.
+ Audit-Poste.ps1 v1.1 : etat de securite d'un poste Windows 10/11, en lecture seule.
  Le script ne change aucun reglage. Il ecrit seulement un rapport texte.
 
  Usage (PowerShell ouvert en administrateur, pour tout voir) :
@@ -46,7 +46,7 @@ function Est-Prive([string]$ip) {
     if ($ip -match '^10\.') { return $true }
     if ($ip -match '^192\.168\.') { return $true }
     if ($ip -match '^172\.(1[6-9]|2[0-9]|3[01])\.') { return $true }
-    if ($ip -match '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.') { return $true }
+    # 100.64.0.0/10 (CGNAT du fournisseur) ne compte pas comme un routeur de la maison
     return $false
 }
 
@@ -56,7 +56,7 @@ try {
     $estAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 } catch { }
 
-$lignes.Add("Audit du poste $env:COMPUTERNAME, utilisateur $env:USERNAME, le $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
+$lignes.Add("Audit-Poste v1.1, poste $env:COMPUTERNAME, utilisateur $env:USERNAME, le $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
 $lignes.Add("Lance en administrateur : $estAdmin")
 if (-not $estAdmin) {
     Write-Host 'Pas lance en administrateur : certaines verifications seront incompletes.' -ForegroundColor Yellow
@@ -96,7 +96,7 @@ Essai 'Chiffrement' {
         try {
             $v = Get-BitLockerVolume -MountPoint $env:SystemDrive
             $fait = $true
-            if ("$($v.ProtectionStatus)" -eq 'On') {
+            if ("$($v.ProtectionStatus)" -eq 'On' -and "$($v.VolumeStatus)" -eq 'FullyEncrypted') {
                 Note 'OK' ("BitLocker " + $env:SystemDrive) ("protection active, {0} % chiffre" -f $v.EncryptionPercentage)
             } else {
                 Note 'A CORRIGER' ("BitLocker " + $env:SystemDrive) ("protection {0}, etat {1} : disque lisible en cas de vol" -f $v.ProtectionStatus, $v.VolumeStatus)
@@ -106,9 +106,9 @@ Essai 'Chiffrement' {
     if (-not $fait) {
         $shell = New-Object -ComObject Shell.Application
         $code = $shell.NameSpace($env:SystemDrive).Self.ExtendedProperty('System.Volume.BitLockerProtection')
-        if ($code -eq 1 -or $code -eq 3 -or $code -eq 5) { Note 'OK' ("Chiffrement " + $env:SystemDrive) "actif (code $code)" }
+        if ($code -eq 1) { Note 'OK' ("Chiffrement " + $env:SystemDrive) 'actif (lu sans droits admin, a confirmer en administrateur)' }
         elseif ($null -eq $code) { Note 'NON VERIFIE' ("Chiffrement " + $env:SystemDrive) 'etat illisible, relancer en administrateur' }
-        else { Note 'A CORRIGER' ("Chiffrement " + $env:SystemDrive) "inactif ou suspendu (code $code) : disque lisible en cas de vol" }
+        else { Note 'NON VERIFIE' ("Chiffrement " + $env:SystemDrive) "code $code, etat incertain : relancer en administrateur" }
     }
 }
 
@@ -178,6 +178,8 @@ Essai 'Connexion' {
         $script:passerelles += $gw
         $ip = ($c.IPv4Address | ForEach-Object { $_.IPAddress }) -join ', '
         Note 'INFO' ("Interface " + $c.InterfaceAlias) "adresse $ip, passerelle $gw"
+        $dns6 = @($c.DNSServer | Where-Object { $_.AddressFamily -eq 23 } | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ -notmatch '^fec0:' })
+        if ($dns6.Count -gt 0) { Note 'INFO' 'DNS IPv6' (($dns6 -join ', ') + ' : le DNS IPv6 se regle a part dans le routeur') }
         $dns = @($c.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses })
         foreach ($d in $dns) {
             if ($filtrants.ContainsKey($d)) { Note 'OK' "DNS $d" ($filtrants[$d] + ', filtre les sites malveillants') }
@@ -221,7 +223,7 @@ if ($SansReseau) {
         $prives = @($sauts | Where-Object { $_ -ne '*' -and (Est-Prive $_) })
         $txt = 'premiers sauts : ' + ($sauts -join ' > ')
         if ($sauts.Count -eq 0) { Note 'NON VERIFIE' 'Double NAT' 'tracert sans reponse' }
-        elseif ($prives.Count -ge 2) { Note 'A CORRIGER' 'Double NAT' ("{0} routeurs prives en serie, {1}" -f $prives.Count, $txt) }
+        elseif ($prives.Count -ge 2) { Note 'INFO' 'Double NAT' ("indice seulement : {0} adresses privees en serie, a confirmer dans les routeurs, {1}" -f $prives.Count, $txt) }
         else { Note 'OK' 'Double NAT' ("un seul routeur prive, {0}" -f $txt) }
     }
 }
